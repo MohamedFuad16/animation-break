@@ -114,6 +114,43 @@ def probe(video: Path) -> dict:
     }
 
 
+FRAME_PTS_FIELDS = ["index", "frame_file", "pts", "pts_time", "frame_duration_s", "key_frame", "pict_type"]
+
+
+def write_frame_pts(frame_rows: list[dict], analysis_dir: Path) -> Path:
+    frame_pts_path = analysis_dir / "frame_pts.csv"
+    with frame_pts_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=FRAME_PTS_FIELDS)
+        writer.writeheader()
+        writer.writerows({key: row.get(key, "") for key in FRAME_PTS_FIELDS} for row in frame_rows)
+    return frame_pts_path
+
+
+def attach_frame_files(frame_rows: list[dict], frames_dir: Path, analysis_dir: Path) -> dict:
+    """Pair extracted PNGs to timestamp rows by decode order and rewrite the CSV.
+
+    PTS-named files sort lexicographically into decode order because the numbers
+    are zero-padded, so position N in the sorted list is the frame described by
+    row N. If the counts disagree, every downstream timestamp is suspect and the
+    caller needs to know rather than silently trusting a shifted mapping.
+    """
+    frames = sorted(frames_dir.glob("frame_*.png"))
+    for row, path in zip(frame_rows, frames):
+        row["frame_file"] = path.name
+    write_frame_pts(frame_rows, analysis_dir)
+    alignment = {
+        "timestamp_rows": len(frame_rows),
+        "extracted_frames": len(frames),
+        "aligned": len(frame_rows) == len(frames),
+    }
+    if not alignment["aligned"]:
+        sys.stderr.write(
+            f"Warning: {len(frame_rows)} timestamp rows but {len(frames)} extracted frames.\n"
+            "Frame-to-timestamp mapping is unreliable; treat measured times as approximate.\n"
+        )
+    return alignment
+
+
 def probe_frame_timestamps(video: Path, analysis_dir: Path, fps: float) -> tuple[list[dict], dict]:
     """Write frame_pts.csv and summarize CFR/VFR timing behavior."""
     result = run(
@@ -149,7 +186,11 @@ def probe_frame_timestamps(video: Path, analysis_dir: Path, fps: float) -> tuple
         frame_rows.append(
             {
                 "index": index,
-                "filename_order": f"frame_{index:06d}.png",
+                # Filled in after extraction. ffmpeg's -frame_pts names PNGs by
+                # presentation timestamp, not by decode order, so the filename
+                # for row N is generally NOT frame_{N}.png. Guessing it sends
+                # readers to the wrong frame.
+                "frame_file": "",
                 "pts": frame.get("pts", ""),
                 "pts_time": round(pts_value, 6),
                 "frame_duration_s": round(duration_value, 6) if duration_value else "",
@@ -158,12 +199,8 @@ def probe_frame_timestamps(video: Path, analysis_dir: Path, fps: float) -> tuple
             }
         )
 
+    write_frame_pts(frame_rows, analysis_dir)
     frame_pts_path = analysis_dir / "frame_pts.csv"
-    with frame_pts_path.open("w", newline="", encoding="utf-8") as handle:
-        fieldnames = ["index", "filename_order", "pts", "pts_time", "frame_duration_s", "key_frame", "pict_type"]
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(frame_rows)
 
     deltas = [
         float(current["pts_time"]) - float(previous["pts_time"])
@@ -497,6 +534,7 @@ def analyze_motion(
             frames[index - 1], frames[index], hashes[index - 1], hashes[index], with_components
         )
         metric["frame"] = index
+        metric["frame_file"] = frames[index].name
         if frame_rows and index < len(frame_rows):
             metric["time_s"] = frame_rows[index]["pts_time"]
             previous_time = float(frame_rows[index - 1]["pts_time"])
@@ -534,6 +572,9 @@ def analyze_motion(
         if active:
             summary["active_start_frame"] = int(active[0]["frame"])
             summary["active_end_frame"] = int(active[-1]["frame"])
+            summary["active_start_time_s"] = active[0]["time_s"]
+            summary["active_end_time_s"] = active[-1]["time_s"]
+            summary["active_duration_s"] = round(float(active[-1]["time_s"]) - float(active[0]["time_s"]), 5)
         peak_index = raw_diffs.index(peak)
         summary["peak_motion_frame"] = int(rows[peak_index]["frame"])
         summary["segments"] = build_segments(rows, threshold)
@@ -543,6 +584,7 @@ def analyze_motion(
     with metrics_path.open("w", newline="", encoding="utf-8") as handle:
         fieldnames = [
             "frame",
+            "frame_file",
             "time_s",
             "delta_time_s",
             "mean_diff",
@@ -592,9 +634,14 @@ def write_report(video: Path, out_dir: Path, metadata: dict, motion: dict, conta
     report_path = analysis_dir / "animation_report.md"
     active_start = motion.get("active_start_frame")
     active_end = motion.get("active_end_frame")
+    # Prefer measured timestamps. Dividing a frame count by nominal fps is wrong
+    # the moment the capture is variable-frame-rate, which screen recordings
+    # routinely are.
     active_duration = ""
-    if isinstance(active_start, int) and isinstance(active_end, int) and metadata.get("fps"):
-        active_duration = f"{max(0, active_end - active_start) / metadata['fps']:.3f}s"
+    if motion.get("active_duration_s") is not None:
+        active_duration = f"{motion['active_duration_s']}s measured"
+    elif isinstance(active_start, int) and isinstance(active_end, int) and metadata.get("fps"):
+        active_duration = f"{max(0, active_end - active_start) / metadata['fps']:.3f}s assuming CFR"
     report = [
         "# Animation Break Report",
         "",
@@ -612,12 +659,13 @@ def write_report(video: Path, out_dir: Path, metadata: dict, motion: dict, conta
         f"- ROI: `{metadata.get('roi', 'full frame')}`",
         f"- FPS: {metadata['fps']:.4f}",
         f"- Duration: {metadata['duration']:.3f}s",
-        f"- Estimated frames: {metadata['frame_count_estimate']}",
-        f"- Frames analyzed: {motion.get('frames_analyzed', 0)}",
+        f"- Container frame count: {metadata['frame_count_estimate']}",
+        f"- Frames actually decoded: {motion.get('frames_analyzed', 0)}",
         f"- Timestamp verdict: {metadata.get('timing', {}).get('timing_verdict', 'unknown')}",
         f"- Duplicate frame pairs: {motion.get('duplicate_frame_pairs', 0)} ({motion.get('duplicate_frame_fraction', 0)})",
         f"- Active frame range: {active_start} to {active_end}" + (f" ({active_duration})" if active_duration else ""),
         f"- Peak motion frame: {motion.get('peak_motion_frame')}",
+        f"- Frame/timestamp alignment: {metadata.get('timing', {}).get('frame_alignment', {}).get('aligned', 'unknown')}",
         f"- Motion threshold: {motion.get('motion_threshold')}",
         f"- High-motion threshold: {motion.get('high_motion_threshold')}",
         "",
@@ -657,6 +705,10 @@ def write_report(video: Path, out_dir: Path, metadata: dict, motion: dict, conta
             "## How To Interpret",
             "",
             "- The active range estimates when visible motion starts and settles.",
+            "- `frame` columns are decode positions; open the file named in `frame_file`. PTS-named "
+            "PNGs are not numbered contiguously, so `frame_<N>.png` is usually not row N.",
+            "- A container frame count above the decoded count means the container metadata is "
+            "optimistic. Trust the decoded timestamps, not nominal fps.",
             "- The peak frame often marks the fastest expansion, collapse, or crossfade.",
             "- Compare centroid movement and changed bounding boxes in `motion.csv` to infer translation, scale, or reveal direction.",
             "- Use `components.csv` to separate independent moving regions before fitting a UI property curve.",
@@ -732,6 +784,8 @@ def main() -> int:
     (analysis_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
     extract_frames(source, frames_dir, roi)
+    metadata["timing"]["frame_alignment"] = attach_frame_files(frame_rows, frames_dir, analysis_dir)
+    (analysis_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     contacts, diffs = make_contact_sheets(source, contact_dir, sample_fps, roi)
     motion = analyze_motion(frames_dir, analysis_dir, metadata["fps"], frame_rows, not args.no_components)
     (analysis_dir / "keyframes.json").write_text(json.dumps(motion, indent=2), encoding="utf-8")

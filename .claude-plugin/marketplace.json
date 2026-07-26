@@ -1,0 +1,30 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "animation-break",
+  "description": "Reverse-engineer UI animations from video into measured, implementable motion plans.",
+  "owner": {
+    "name": "Mohamed Fuad"
+  },
+  "plugins": [
+    {
+      "name": "animation-break",
+      "source": "./plugins/animation-break",
+      "description": "Break a UI animation video down frame by frame — exact timestamps, motion metrics, masks, keyframes — and translate it into SwiftUI, CSS, or React motion with an explicit error report instead of a vibes-based copy.",
+      "version": "1.0.0",
+      "category": "design",
+      "author": {
+        "name": "Mohamed Fuad"
+      },
+      "keywords": [
+        "animation",
+        "motion",
+        "video",
+        "ffmpeg",
+        "swiftui",
+        "css",
+        "easing",
+        "reverse-engineering"
+      ]
+    }
+  ]
+}

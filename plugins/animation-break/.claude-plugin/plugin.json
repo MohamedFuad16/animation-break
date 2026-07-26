@@ -1,0 +1,20 @@
+{
+  "name": "animation-break",
+  "description": "Break a UI animation video down frame by frame — exact timestamps, motion metrics, masks, keyframes — and translate it into SwiftUI, CSS, or React motion with an explicit error report instead of a vibes-based copy.",
+  "version": "1.0.0",
+  "author": {
+    "name": "Mohamed Fuad"
+  },
+  "homepage": "https://github.com/MohamedFuad16/animation-break",
+  "license": "MIT",
+  "keywords": [
+    "animation",
+    "motion",
+    "video",
+    "ffmpeg",
+    "swiftui",
+    "css",
+    "easing",
+    "reverse-engineering"
+  ]
+}
